@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: sahil-trading-platform
+    runtime: node
+    region: singapore
+    plan: free
+    buildCommand: npm install --include=dev && npm run build
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_VERSION
+        value: 20.18.0
+      - key: ENCRYPTION_KEY
+        generateValue: true
+      - key: EXNESS_API_BASE_URL
+        value: https://api.exness.com

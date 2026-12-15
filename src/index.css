@@ -1,0 +1,15 @@
+@import "tailwindcss";
+
+@layer base {
+  body {
+    font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background-color: #f8fafc;
+    color: #0f172a;
+  }
+}
+
+/* Masked multiline textarea for Ed25519 private keys when hidden */
+.secret-masked {
+  -webkit-text-security: disc;
+  text-security: disc;
+}
