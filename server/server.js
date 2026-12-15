@@ -6,7 +6,20 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { initDb, getDb, sanitizeAccountRow } from './db.js';
+import {
+  initDb,
+  getDbMode,
+  countAccounts,
+  getAccountsWithCounts,
+  getAccountRaw,
+  getAccountFull,
+  insertAccount,
+  updateAccountAfterSync,
+  updateAccountBalanceAfterImport,
+  deleteAccountById,
+  getClosedSummary,
+  upsertTradesAndPositions,
+} from './db.js';
 import { encryptSecret, decryptSecret, maskApiKey } from './crypto.js';
 import { pullExnessAccountData } from './exnessClient.js';
 
@@ -15,179 +28,54 @@ const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, '..');
 const DIST_DIR = path.join(ROOT_DIR, 'dist');
 
-initDb();
+await initDb();
 
 const app = express();
 app.use(cors());
 app.use(express.json({ limit: '15mb' }));
 
-function getAccountsWithCounts(db) {
-  const rows = db
-    .prepare(
-      `
-      SELECT a.*,
-        (SELECT COUNT(*) FROM trades t WHERE t.account_id = a.id AND t.status = 'Closed') AS closed_count,
-        (SELECT COUNT(*) FROM positions p WHERE p.account_id = a.id) AS open_count,
-        (SELECT COALESCE(SUM(t.profit), 0) FROM trades t WHERE t.account_id = a.id AND t.status = 'Closed') AS total_realized_pnl
-      FROM accounts a
-      ORDER BY a.created_at DESC
-    `
-    )
-    .all();
-  return rows.map(sanitizeAccountRow);
-}
-
-function getAccountFull(db, accountId) {
-  const row = db
-    .prepare(
-      `
-      SELECT a.*,
-        (SELECT COUNT(*) FROM trades t WHERE t.account_id = a.id AND t.status = 'Closed') AS closed_count,
-        (SELECT COUNT(*) FROM positions p WHERE p.account_id = a.id) AS open_count,
-        (SELECT COALESCE(SUM(t.profit), 0) FROM trades t WHERE t.account_id = a.id AND t.status = 'Closed') AS total_realized_pnl
-      FROM accounts a
-      WHERE a.id = ?
-    `
-    )
-    .get(accountId);
-  if (!row) return null;
-  const trades = db
-    .prepare('SELECT * FROM trades WHERE account_id = ? ORDER BY close_time DESC')
-    .all(accountId);
-  const positions = db
-    .prepare('SELECT * FROM positions WHERE account_id = ? ORDER BY open_time DESC')
-    .all(accountId);
-  return {
-    account: sanitizeAccountRow(row),
-    trades,
-    positions,
-  };
-}
-
-function upsertTradesAndPositions(db, accountId, trades = [], positions = [], replacePositions = false) {
-  const upsertTrade = db.prepare(`
-    INSERT INTO trades (
-      id, account_id, external_id, symbol, side, lots,
-      open_time, close_time, open_price, close_price,
-      commission, swap, gross_profit, profit, status, source
-    ) VALUES (
-      @id, @account_id, @external_id, @symbol, @side, @lots,
-      @open_time, @close_time, @open_price, @close_price,
-      @commission, @swap, @gross_profit, @profit, @status, @source
-    )
-    ON CONFLICT(account_id, external_id) DO UPDATE SET
-      symbol = excluded.symbol,
-      side = excluded.side,
-      lots = excluded.lots,
-      open_time = excluded.open_time,
-      close_time = excluded.close_time,
-      open_price = excluded.open_price,
-      close_price = excluded.close_price,
-      commission = excluded.commission,
-      swap = excluded.swap,
-      gross_profit = excluded.gross_profit,
-      profit = excluded.profit,
-      status = excluded.status,
-      source = excluded.source
-  `);
-
-  const upsertPos = db.prepare(`
-    INSERT INTO positions (
-      id, account_id, external_id, symbol, side, lots,
-      open_time, open_price, current_price, swap, profit
-    ) VALUES (
-      @id, @account_id, @external_id, @symbol, @side, @lots,
-      @open_time, @open_price, @current_price, @swap, @profit
-    )
-    ON CONFLICT(account_id, external_id) DO UPDATE SET
-      symbol = excluded.symbol,
-      side = excluded.side,
-      lots = excluded.lots,
-      open_time = excluded.open_time,
-      open_price = excluded.open_price,
-      current_price = excluded.current_price,
-      swap = excluded.swap,
-      profit = excluded.profit
-  `);
-
-  const tx = db.transaction(() => {
-    for (const t of trades) {
-      upsertTrade.run({
-        id: crypto.randomUUID(),
-        account_id: accountId,
-        external_id: String(t.external_id || crypto.randomUUID()),
-        symbol: String(t.symbol || 'UNKNOWN').toUpperCase(),
-        side: t.side === 'Sell' ? 'Sell' : 'Buy',
-        lots: Number(t.lots) || 0,
-        open_time: String(t.open_time || t.close_time || new Date().toISOString()),
-        close_time: String(t.close_time || t.open_time || new Date().toISOString()),
-        open_price: Number(t.open_price) || 0,
-        close_price: Number(t.close_price) || 0,
-        commission: Number(t.commission) || 0,
-        swap: Number(t.swap) || 0,
-        gross_profit: Number(t.gross_profit ?? t.profit) || 0,
-        profit: Number(t.profit) || 0,
-        status: t.status || 'Closed',
-        source: t.source || 'exness_api',
-      });
-    }
-
-    if (replacePositions) {
-      db.prepare('DELETE FROM positions WHERE account_id = ?').run(accountId);
-    }
-
-    for (const p of positions) {
-      upsertPos.run({
-        id: crypto.randomUUID(),
-        account_id: accountId,
-        external_id: String(p.external_id || crypto.randomUUID()),
-        symbol: String(p.symbol || 'UNKNOWN').toUpperCase(),
-        side: p.side === 'Sell' ? 'Sell' : 'Buy',
-        lots: Number(p.lots) || 0,
-        open_time: String(p.open_time || new Date().toISOString()),
-        open_price: Number(p.open_price) || 0,
-        current_price: Number(p.current_price) || 0,
-        swap: Number(p.swap) || 0,
-        profit: Number(p.profit) || 0,
-      });
-    }
-  });
-
-  tx();
-}
-
 // Health check
-app.get('/api/health', (_req, res) => {
-  const db = getDb();
-  const row = db.prepare('SELECT COUNT(*) AS count FROM accounts').get();
-  res.json({
-    ok: true,
-    status: 'connected',
-    service: 'sahil-trading-platform',
-    timestamp: new Date().toISOString(),
-    accountsCount: row?.count ?? 0,
-  });
+app.get('/api/health', async (_req, res) => {
+  try {
+    const accountsCount = await countAccounts();
+    res.json({
+      ok: true,
+      status: 'connected',
+      service: 'sahil-trading-platform',
+      storage: getDbMode(),
+      timestamp: new Date().toISOString(),
+      accountsCount,
+    });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
 });
 
 // List all connected accounts (never returns encrypted secrets)
-app.get('/api/accounts', (_req, res) => {
-  const db = getDb();
-  res.json({ ok: true, accounts: getAccountsWithCounts(db) });
+app.get('/api/accounts', async (_req, res) => {
+  try {
+    const accounts = await getAccountsWithCounts();
+    res.json({ ok: true, accounts });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
 });
 
 // Get single account + trades + open positions
-app.get('/api/accounts/:id', (req, res) => {
-  const db = getDb();
-  const payload = getAccountFull(db, req.params.id);
-  if (!payload) {
-    return res.status(404).json({ ok: false, error: 'Account not found' });
+app.get('/api/accounts/:id', async (req, res) => {
+  try {
+    const payload = await getAccountFull(req.params.id);
+    if (!payload) {
+      return res.status(404).json({ ok: false, error: 'Account not found' });
+    }
+    return res.json({ ok: true, ...payload });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err.message });
   }
-  return res.json({ ok: true, ...payload });
 });
 
 // Create an import-only account (for CSV / MT5 HTML statement upload)
-app.post('/api/accounts', (req, res) => {
-  const db = getDb();
+app.post('/api/accounts', async (req, res) => {
   const {
     nickname,
     accountNumber = 'IMPORT',
@@ -201,37 +89,40 @@ app.post('/api/accounts', (req, res) => {
     return res.status(400).json({ ok: false, error: 'Account nickname is required' });
   }
 
-  const now = new Date().toISOString();
-  const id = crypto.randomUUID();
-  db.prepare(`
-    INSERT INTO accounts (
-      id, nickname, broker, account_number, environment, server,
-      connection_type, currency, created_at, updated_at
-    ) VALUES (?, ?, 'Exness', ?, ?, ?, 'import', ?, ?, ?)
-  `).run(
-    id,
-    cleanNickname,
-    String(accountNumber).trim() || 'IMPORT',
-    environment === 'Demo' ? 'Demo' : 'Real',
-    String(server || '').trim(),
-    String(currency || 'USD').trim(),
-    now,
-    now
-  );
+  try {
+    const now = new Date().toISOString();
+    const id = crypto.randomUUID();
+    await insertAccount({
+      id,
+      nickname: cleanNickname,
+      broker: 'Exness',
+      account_number: String(accountNumber).trim() || 'IMPORT',
+      environment: environment === 'Demo' ? 'Demo' : 'Real',
+      server: String(server || '').trim(),
+      connection_type: 'import',
+      currency: String(currency || 'USD').trim(),
+      created_at: now,
+      updated_at: now,
+    });
 
-  const full = getAccountFull(db, id);
-  return res.status(201).json({ ok: true, ...full });
+    const full = await getAccountFull(id);
+    return res.status(201).json({ ok: true, ...full });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err.message });
+  }
 });
 
 // Delete account (cascades trades and positions)
-app.delete('/api/accounts/:id', (req, res) => {
-  const db = getDb();
-  const existing = db.prepare('SELECT id FROM accounts WHERE id = ?').get(req.params.id);
-  if (!existing) {
-    return res.status(404).json({ ok: false, error: 'Account not found' });
+app.delete('/api/accounts/:id', async (req, res) => {
+  try {
+    const deleted = await deleteAccountById(req.params.id);
+    if (!deleted) {
+      return res.status(404).json({ ok: false, error: 'Account not found' });
+    }
+    return res.json({ ok: true, deletedId: req.params.id });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err.message });
   }
-  db.prepare('DELETE FROM accounts WHERE id = ?').run(req.params.id);
-  return res.json({ ok: true, deletedId: req.params.id });
 });
 
 // Connect Exness account via official API Key + Ed25519 Secret
@@ -279,48 +170,37 @@ app.post('/api/brokers/exness/connect', async (req, res) => {
       });
     }
 
-    const db = getDb();
     const now = new Date().toISOString();
     const id = crypto.randomUUID();
     const meta = result.accountMeta;
 
-    db.prepare(`
-      INSERT INTO accounts (
-        id, nickname, broker, account_number, environment, server,
-        api_host, discovered_host, api_key_masked, api_key_enc, api_secret_enc,
-        connection_type, currency, balance, equity, margin, free_margin, floating_pnl,
-        last_synced_at, created_at, updated_at
-      ) VALUES (
-        ?, ?, 'Exness', ?, ?, ?,
-        ?, ?, ?, ?, ?,
-        'api_key', ?, ?, ?, ?, ?, ?,
-        ?, ?, ?
-      )
-    `).run(
+    await insertAccount({
       id,
-      String(nickname).trim(),
-      String(accountNumber).trim(),
-      environment === 'Demo' ? 'Demo' : 'Real',
-      meta.server || String(server || '').trim(),
-      String(apiHost || 'https://api.exness.com').trim(),
-      meta.discovered_host || '',
-      maskApiKey(apiKey),
-      encryptSecret(String(apiKey).trim()),
-      encryptSecret(String(apiSecret).trim()),
-      meta.currency || 'USD',
-      meta.balance || 0,
-      meta.equity || 0,
-      meta.margin || 0,
-      meta.free_margin || 0,
-      meta.floating_pnl || 0,
-      now,
-      now,
-      now
-    );
+      nickname: String(nickname).trim(),
+      broker: 'Exness',
+      account_number: String(accountNumber).trim(),
+      environment: environment === 'Demo' ? 'Demo' : 'Real',
+      server: meta.server || String(server || '').trim(),
+      api_host: String(apiHost || 'https://api.exness.com').trim(),
+      discovered_host: meta.discovered_host || '',
+      api_key_masked: maskApiKey(apiKey),
+      api_key_enc: encryptSecret(String(apiKey).trim()),
+      api_secret_enc: encryptSecret(String(apiSecret).trim()),
+      connection_type: 'api_key',
+      currency: meta.currency || 'USD',
+      balance: meta.balance || 0,
+      equity: meta.equity || 0,
+      margin: meta.margin || 0,
+      free_margin: meta.free_margin || 0,
+      floating_pnl: meta.floating_pnl || 0,
+      last_synced_at: now,
+      created_at: now,
+      updated_at: now,
+    });
 
-    upsertTradesAndPositions(db, id, result.trades, result.positions, true);
+    await upsertTradesAndPositions(id, result.trades, result.positions, true);
 
-    const full = getAccountFull(db, id);
+    const full = await getAccountFull(id);
     return res.status(201).json({
       ok: true,
       ...full,
@@ -337,22 +217,21 @@ app.post('/api/brokers/exness/connect', async (req, res) => {
 
 // Manual Resync for an active account
 app.post('/api/accounts/:id/sync', async (req, res) => {
-  const db = getDb();
-  const account = db.prepare('SELECT * FROM accounts WHERE id = ?').get(req.params.id);
-  if (!account) {
-    return res.status(404).json({ ok: false, error: 'Account not found.' });
-  }
-
-  if (!account.api_key_enc || !account.api_secret_enc) {
-    return res.status(400).json({
-      ok: false,
-      error:
-        'This account was created via Statement Import and has no stored Exness API key. Import a new statement or connect via API Key.',
-      diagnostics: [],
-    });
-  }
-
   try {
+    const account = await getAccountRaw(req.params.id);
+    if (!account) {
+      return res.status(404).json({ ok: false, error: 'Account not found.' });
+    }
+
+    if (!account.api_key_enc || !account.api_secret_enc) {
+      return res.status(400).json({
+        ok: false,
+        error:
+          'This account was created via Statement Import and has no stored Exness API key. Import a new statement or connect via API Key.',
+        diagnostics: [],
+      });
+    }
+
     const apiKey = decryptSecret(account.api_key_enc);
     const apiSecret = decryptSecret(account.api_secret_enc);
 
@@ -374,38 +253,10 @@ app.post('/api/accounts/:id/sync', async (req, res) => {
     }
 
     const now = new Date().toISOString();
-    const meta = result.accountMeta;
+    await updateAccountAfterSync(account.id, result.accountMeta, now);
+    await upsertTradesAndPositions(account.id, result.trades, result.positions, true);
 
-    db.prepare(`
-      UPDATE accounts SET
-        server = COALESCE(NULLIF(?, ''), server),
-        discovered_host = COALESCE(NULLIF(?, ''), discovered_host),
-        currency = COALESCE(NULLIF(?, ''), currency),
-        balance = ?,
-        equity = ?,
-        margin = ?,
-        free_margin = ?,
-        floating_pnl = ?,
-        last_synced_at = ?,
-        updated_at = ?
-      WHERE id = ?
-    `).run(
-      meta.server || '',
-      meta.discovered_host || '',
-      meta.currency || '',
-      meta.balance || 0,
-      meta.equity || 0,
-      meta.margin || 0,
-      meta.free_margin || 0,
-      meta.floating_pnl || 0,
-      now,
-      now,
-      account.id
-    );
-
-    upsertTradesAndPositions(db, account.id, result.trades, result.positions, true);
-
-    const full = getAccountFull(db, account.id);
+    const full = await getAccountFull(account.id);
     return res.json({
       ok: true,
       ...full,
@@ -420,62 +271,61 @@ app.post('/api/accounts/:id/sync', async (req, res) => {
   }
 });
 
-// Import parsed trades (from CSV / MT5 HTML / TSV / JSON) into SQLite
-app.post('/api/accounts/:id/import', (req, res) => {
-  const db = getDb();
-  const account = db.prepare('SELECT * FROM accounts WHERE id = ?').get(req.params.id);
-  if (!account) {
-    return res.status(404).json({ ok: false, error: 'Account not found.' });
+// Import parsed trades (from CSV / MT5 HTML / TSV / JSON) into DB
+app.post('/api/accounts/:id/import', async (req, res) => {
+  try {
+    const account = await getAccountRaw(req.params.id);
+    if (!account) {
+      return res.status(404).json({ ok: false, error: 'Account not found.' });
+    }
+
+    const { trades = [], positions = [], accountMeta = null } = req.body || {};
+    if (!Array.isArray(trades) || trades.length === 0) {
+      return res.status(400).json({ ok: false, error: 'No valid trades provided for import.' });
+    }
+
+    const normalizedTrades = trades.map((t, idx) => ({
+      ...t,
+      external_id: String(t.external_id || `imp-${idx}-${t.symbol}-${t.close_time}-${t.profit}`),
+      source: t.source || 'statement_import',
+    }));
+
+    await upsertTradesAndPositions(
+      account.id,
+      normalizedTrades,
+      Array.isArray(positions) ? positions : [],
+      false
+    );
+
+    const now = new Date().toISOString();
+    const summary = await getClosedSummary(account.id);
+
+    const newBalance =
+      accountMeta && typeof accountMeta.balance === 'number'
+        ? accountMeta.balance
+        : Number(account.balance) || summary.net_pnl;
+    const newEquity =
+      accountMeta && typeof accountMeta.equity === 'number'
+        ? accountMeta.equity
+        : Number(account.equity) || newBalance;
+
+    await updateAccountBalanceAfterImport(account.id, newBalance, newEquity, now);
+
+    const importedNetPnl = Number(
+      normalizedTrades.reduce((sum, t) => sum + (Number(t.profit) || 0), 0).toFixed(2)
+    );
+    const full = await getAccountFull(account.id);
+
+    return res.json({
+      ok: true,
+      importedCount: normalizedTrades.length,
+      importedNetPnl,
+      totalTrades: summary.cnt,
+      ...full,
+    });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err.message });
   }
-
-  const { trades = [], positions = [], accountMeta = null } = req.body || {};
-  if (!Array.isArray(trades) || trades.length === 0) {
-    return res.status(400).json({ ok: false, error: 'No valid trades provided for import.' });
-  }
-
-  const normalizedTrades = trades.map((t, idx) => ({
-    ...t,
-    external_id: String(t.external_id || `imp-${idx}-${t.symbol}-${t.close_time}-${t.profit}`),
-    source: t.source || 'statement_import',
-  }));
-
-  upsertTradesAndPositions(db, account.id, normalizedTrades, Array.isArray(positions) ? positions : [], false);
-
-  const now = new Date().toISOString();
-  const netPnlRow = db
-    .prepare("SELECT COALESCE(SUM(profit), 0) AS net_pnl, COUNT(*) AS cnt FROM trades WHERE account_id = ? AND status = 'Closed'")
-    .get(account.id);
-
-  const newBalance =
-    accountMeta && typeof accountMeta.balance === 'number'
-      ? accountMeta.balance
-      : account.balance || netPnlRow.net_pnl;
-  const newEquity =
-    accountMeta && typeof accountMeta.equity === 'number'
-      ? accountMeta.equity
-      : account.equity || newBalance;
-
-  db.prepare(`
-    UPDATE accounts SET
-      balance = ?,
-      equity = ?,
-      last_synced_at = ?,
-      updated_at = ?
-    WHERE id = ?
-  `).run(newBalance, newEquity, now, now, account.id);
-
-  const importedNetPnl = Number(
-    normalizedTrades.reduce((sum, t) => sum + (Number(t.profit) || 0), 0).toFixed(2)
-  );
-  const full = getAccountFull(db, account.id);
-
-  return res.json({
-    ok: true,
-    importedCount: normalizedTrades.length,
-    importedNetPnl,
-    totalTrades: netPnlRow.cnt,
-    ...full,
-  });
 });
 
 // OAuth2 PKCE pending state store (10-minute TTL)
@@ -511,7 +361,6 @@ function getOAuthConfig() {
   };
 }
 
-// OAuth Partner status endpoint
 app.get('/api/brokers/exness/oauth/status', (_req, res) => {
   const cfg = getOAuthConfig();
   return res.json({
@@ -523,7 +372,6 @@ app.get('/api/brokers/exness/oauth/status', (_req, res) => {
   });
 });
 
-// OAuth Partner authorize endpoint (PKCE S256 + CSRF state)
 app.get('/api/brokers/exness/oauth/authorize', (req, res) => {
   cleanupExpiredOAuthStates();
   const cfg = getOAuthConfig();
@@ -578,7 +426,6 @@ app.get('/api/brokers/exness/oauth/authorize', (req, res) => {
   });
 });
 
-// OAuth Partner callback — verifies state, exchanges authorization code + PKCE verifier for tokens
 app.post('/api/brokers/exness/oauth/callback', async (req, res) => {
   cleanupExpiredOAuthStates();
   const cfg = getOAuthConfig();
@@ -643,32 +490,30 @@ app.post('/api/brokers/exness/oauth/callback', async (req, res) => {
       });
     }
 
-    const db = getDb();
     const now = new Date().toISOString();
     const id = crypto.randomUUID();
     const accountNumber = String(
       tokenData.account_id || tokenData.sub || `OAUTH-${id.slice(0, 6).toUpperCase()}`
     );
 
-    db.prepare(`
-      INSERT INTO accounts (
-        id, nickname, broker, account_number, environment, server,
-        api_key_masked, api_key_enc, api_secret_enc,
-        connection_type, currency, last_synced_at, created_at, updated_at
-      ) VALUES (?, ?, 'Exness', ?, 'Real', 'Exness OAuth Partner', ?, ?, ?, 'oauth', 'USD', ?, ?, ?)
-    `).run(
+    await insertAccount({
       id,
-      `Exness OAuth (${accountNumber})`,
-      accountNumber,
-      maskApiKey(tokenData.access_token),
-      encryptSecret(tokenData.access_token),
-      encryptSecret(tokenData.refresh_token || ''),
-      now,
-      now,
-      now
-    );
+      nickname: `Exness OAuth (${accountNumber})`,
+      broker: 'Exness',
+      account_number: accountNumber,
+      environment: 'Real',
+      server: 'Exness OAuth Partner',
+      api_key_masked: maskApiKey(tokenData.access_token),
+      api_key_enc: encryptSecret(tokenData.access_token),
+      api_secret_enc: encryptSecret(tokenData.refresh_token || ''),
+      connection_type: 'oauth',
+      currency: 'USD',
+      last_synced_at: now,
+      created_at: now,
+      updated_at: now,
+    });
 
-    const full = getAccountFull(db, id);
+    const full = await getAccountFull(id);
     return res.status(201).json({
       ok: true,
       configured: true,
@@ -696,5 +541,7 @@ const PORT = Number(process.env.PORT) || 4000;
 const HOST = process.env.PORT ? '0.0.0.0' : '127.0.0.1';
 
 app.listen(PORT, HOST, () => {
-  console.log(`[Sahil Trading Platform] API server running at http://${HOST}:${PORT}`);
+  console.log(
+    `[Sahil Trading Platform] API server running at http://${HOST}:${PORT} (storage: ${getDbMode()})`
+  );
 });
