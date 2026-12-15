@@ -60,7 +60,7 @@ export function hashSessionToken(token) {
 /**
  * Checks Telegram Bot getUpdates for a user who tapped Start via deep link:
  * https://t.me/<BOT_USERNAME>?start=phone_<digitsOnly>
- * or shared their contact with the bot.
+ * OR sent their phone number / shared contact / sent plain "/start" recently.
  */
 export async function resolveTelegramChatIdForPhone(digitsOnly) {
   const cfg = getTelegramConfig();
@@ -75,6 +75,9 @@ export async function resolveTelegramChatIdForPhone(digitsOnly) {
     if (!data.ok || !Array.isArray(data.result)) return null;
 
     const targetPayload = `phone_${digitsOnly}`;
+    const last10 = digitsOnly.length >= 10 ? digitsOnly.slice(-10) : digitsOnly;
+    let recentPlainStartChatId = null;
+    const nowSec = Math.floor(Date.now() / 1000);
 
     // Search newest messages first
     for (let i = data.result.length - 1; i >= 0; i--) {
@@ -82,20 +85,40 @@ export async function resolveTelegramChatIdForPhone(digitsOnly) {
       if (!msg?.chat?.id) continue;
 
       const text = String(msg.text || '').trim();
+      const textDigits = text.replace(/[^0-9]/g, '');
+
+      // Priority 1: Exact deep-link payload match (/start phone_91...)
+      if (text === `/start ${targetPayload}` || text.includes(targetPayload)) {
+        return String(msg.chat.id);
+      }
+
+      // Priority 2: User sent their phone number (full or last 10 digits)
       if (
-        text === `/start ${targetPayload}` ||
-        text.includes(targetPayload) ||
-        text.replace(/[^0-9]/g, '') === digitsOnly
+        textDigits &&
+        (textDigits === digitsOnly || (last10.length >= 10 && textDigits.endsWith(last10)))
       ) {
         return String(msg.chat.id);
       }
 
+      // Priority 3: User shared Telegram contact
       const contactPhone = String(msg.contact?.phone_number || '').replace(/[^0-9]/g, '');
-      if (contactPhone && contactPhone === digitsOnly) {
+      if (
+        contactPhone &&
+        (contactPhone === digitsOnly || (last10.length >= 10 && contactPhone.endsWith(last10)))
+      ) {
         return String(msg.chat.id);
       }
+
+      // Priority 4: Fallback to most recent plain /start (Telegram Desktop often strips ?start= payload)
+      if (!recentPlainStartChatId && text.startsWith('/start')) {
+        const msgAgeSec = nowSec - (Number(msg.date) || 0);
+        if (msgAgeSec <= 86400) {
+          recentPlainStartChatId = String(msg.chat.id);
+        }
+      }
     }
-    return null;
+
+    return recentPlainStartChatId;
   } catch {
     return null;
   }
