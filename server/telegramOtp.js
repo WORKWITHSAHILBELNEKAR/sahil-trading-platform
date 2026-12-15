@@ -1,14 +1,65 @@
 import crypto from 'node:crypto';
+import https from 'node:https';
+
+function telegramApiRequest(method, path, bodyObj = null) {
+  return new Promise((resolve, reject) => {
+    const bodyStr = bodyObj ? JSON.stringify(bodyObj) : null;
+    const req = https.request(
+      {
+        hostname: 'api.telegram.org',
+        port: 443,
+        path,
+        method,
+        family: 4, // Force IPv4 to avoid Render IPv6 fetch failures
+        timeout: 12000,
+        headers: {
+          Accept: 'application/json',
+          ...(bodyStr
+            ? {
+                'Content-Type': 'application/json',
+                'Content-Length': Buffer.byteLength(bodyStr),
+              }
+            : {}),
+        },
+      },
+      (res) => {
+        let chunks = '';
+        res.on('data', (d) => {
+          chunks += d;
+        });
+        res.on('end', () => {
+          let data = {};
+          try {
+            data = chunks ? JSON.parse(chunks) : {};
+          } catch {
+            data = {};
+          }
+          resolve({ status: res.statusCode || 0, ok: (res.statusCode || 0) >= 200 && (res.statusCode || 0) < 300, data });
+        });
+      }
+    );
+    req.on('timeout', () => {
+      req.destroy(new Error('Telegram API request timed out'));
+    });
+    req.on('error', (err) => reject(err));
+    if (bodyStr) req.write(bodyStr);
+    req.end();
+  });
+}
 
 export function getTelegramConfig() {
-  const token = (process.env.TELEGRAM_BOT_TOKEN || '')
-    .trim()
-    .replace(/^bot(?=\d+:)/i, '');
+  const raw = String(process.env.TELEGRAM_BOT_TOKEN || '').trim();
+  // Automatically extract clean Telegram Bot Token (digits:alphanumeric) even if extra text/prefix was pasted
+  const match = raw.match(/\d{6,15}:[A-Za-z0-9_-]{20,}/);
+  const token = match ? match[0] : raw.replace(/^bot(?=\d+:)/i, '');
   const botUsername = (process.env.TELEGRAM_BOT_USERNAME || '')
     .trim()
-    .replace(/^@/, '');
+    .replace(/^@/, '')
+    .replace(/^https?:\/\/t\.me\//i, '')
+    .split(/[/?\s]/)[0];
   return {
     configured: Boolean(token && botUsername),
+    tokenFormatValid: Boolean(match),
     token,
     botUsername,
   };
@@ -64,23 +115,33 @@ export async function checkTelegramBotHealth() {
   if (!cfg.configured) {
     return { ok: false, configured: false, error: 'TELEGRAM_BOT_TOKEN or TELEGRAM_BOT_USERNAME not set' };
   }
+  if (!cfg.tokenFormatValid) {
+    return {
+      ok: false,
+      configured: true,
+      tokenFormatValid: false,
+      error: 'TELEGRAM_BOT_TOKEN format is invalid. Expected format like 1234567890:AAH...',
+    };
+  }
   try {
-    const meRes = await fetch(`https://api.telegram.org/bot${cfg.token}/getMe`);
-    const meData = await meRes.json().catch(() => ({}));
+    const meRes = await telegramApiRequest('GET', `/bot${cfg.token}/getMe`);
+    const meData = meRes.data;
     if (!meRes.ok || !meData.ok) {
       return {
         ok: false,
         configured: true,
+        tokenFormatValid: true,
         httpStatus: meRes.status,
         error: meData.description || `Telegram getMe failed (HTTP ${meRes.status})`,
       };
     }
 
-    const updRes = await fetch(`https://api.telegram.org/bot${cfg.token}/getUpdates?limit=100`);
-    const updData = await updRes.json().catch(() => ({}));
+    const updRes = await telegramApiRequest('GET', `/bot${cfg.token}/getUpdates?limit=100`);
+    const updData = updRes.data;
     return {
       ok: Boolean(updRes.ok && updData.ok),
       configured: true,
+      tokenFormatValid: true,
       configuredUsername: cfg.botUsername,
       actualBotUsername: meData.result?.username || '',
       usernameMatches:
@@ -89,7 +150,7 @@ export async function checkTelegramBotHealth() {
       updatesError: updData.ok ? null : updData.description || `HTTP ${updRes.status}`,
     };
   } catch (err) {
-    return { ok: false, configured: true, error: err.message };
+    return { ok: false, configured: true, error: `${err.code || ''} ${err.message}`.trim() };
   }
 }
 
@@ -101,10 +162,13 @@ export async function checkTelegramBotHealth() {
 export async function resolveTelegramChatIdForPhone(digitsOnly) {
   const cfg = getTelegramConfig();
   if (!cfg.configured) return { chatId: null, reason: 'not_configured' };
+  if (!cfg.tokenFormatValid) {
+    return { chatId: null, reason: 'invalid_token_format (expected 1234567890:AAH...)' };
+  }
 
   try {
-    const res = await fetch(`https://api.telegram.org/bot${cfg.token}/getUpdates?limit=100`);
-    const data = await res.json().catch(() => ({}));
+    const res = await telegramApiRequest('GET', `/bot${cfg.token}/getUpdates?limit=100`);
+    const data = res.data;
     if (!res.ok || !data.ok || !Array.isArray(data.result)) {
       return {
         chatId: null,
@@ -198,16 +262,12 @@ export async function sendTelegramOtpMessage({ chatId, otp, purpose, phoneE164 }
     `Valid for 5 minutes. Never share this code with anyone.`,
   ].join('\n');
 
-  const res = await fetch(`https://api.telegram.org/bot${cfg.token}/sendMessage`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      chat_id: String(chatId),
-      text,
-    }),
+  const res = await telegramApiRequest('POST', `/bot${cfg.token}/sendMessage`, {
+    chat_id: String(chatId),
+    text,
   });
 
-  const data = await res.json().catch(() => ({}));
+  const data = res.data;
   if (!res.ok || !data.ok) {
     throw new Error(
       data.description || `Failed to send Telegram OTP (HTTP ${res.status}). Make sure you clicked Start in @${cfg.botUsername}.`
