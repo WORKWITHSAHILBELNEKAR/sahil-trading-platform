@@ -1,7 +1,9 @@
 import crypto from 'node:crypto';
 
 export function getTelegramConfig() {
-  const token = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+  const token = (process.env.TELEGRAM_BOT_TOKEN || '')
+    .trim()
+    .replace(/^bot(?=\d+:)/i, '');
   const botUsername = (process.env.TELEGRAM_BOT_USERNAME || '')
     .trim()
     .replace(/^@/, '');
