@@ -9,6 +9,17 @@ import { fileURLToPath } from 'node:url';
 import {
   initDb,
   getDbMode,
+  sanitizeUserRow,
+  getUserByPhone,
+  createUser,
+  updateUserPassword,
+  updateUserTelegramChatId,
+  createOtpCode,
+  verifyAndConsumeOtp,
+  createSession,
+  getSessionUser,
+  deleteSession,
+  deleteAllUserSessions,
   countAccounts,
   getAccountsWithCounts,
   getAccountRaw,
@@ -22,6 +33,17 @@ import {
 } from './db.js';
 import { encryptSecret, decryptSecret, maskApiKey } from './crypto.js';
 import { pullExnessAccountData } from './exnessClient.js';
+import {
+  getTelegramConfig,
+  normalizePhone,
+  generateSixDigitOtp,
+  hashOtp,
+  hashPassword,
+  verifyPassword,
+  hashSessionToken,
+  resolveTelegramChatIdForPhone,
+  sendTelegramOtpMessage,
+} from './telegramOtp.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -34,15 +56,57 @@ const app = express();
 app.use(cors());
 app.use(express.json({ limit: '15mb' }));
 
+function extractBearerToken(req) {
+  const auth = req.headers.authorization || '';
+  if (auth.startsWith('Bearer ')) {
+    return auth.slice(7).trim();
+  }
+  return '';
+}
+
+async function requireAuth(req, res, next) {
+  try {
+    const token = extractBearerToken(req);
+    if (!token) {
+      return res.status(401).json({ ok: false, error: 'Authentication required. Please sign in.' });
+    }
+    const user = await getSessionUser(hashSessionToken(token));
+    if (!user) {
+      return res.status(401).json({ ok: false, error: 'Session expired. Please sign in again.' });
+    }
+    req.user = sanitizeUserRow(user);
+    req.sessionToken = token;
+    return next();
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err.message });
+  }
+}
+
+async function issueSession(user) {
+  const rawToken = crypto.randomBytes(32).toString('hex');
+  const expiresAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
+  await createSession({
+    tokenHash: hashSessionToken(rawToken),
+    userId: user.id,
+    expiresAt,
+  });
+  return {
+    token: rawToken,
+    user: sanitizeUserRow(user),
+  };
+}
+
 // Health check
 app.get('/api/health', async (_req, res) => {
   try {
     const accountsCount = await countAccounts();
+    const tg = getTelegramConfig();
     res.json({
       ok: true,
       status: 'connected',
       service: 'sahil-trading-platform',
       storage: getDbMode(),
+      telegramOtpConfigured: tg.configured,
       timestamp: new Date().toISOString(),
       accountsCount,
     });
@@ -51,20 +115,276 @@ app.get('/api/health', async (_req, res) => {
   }
 });
 
-// List all connected accounts (never returns encrypted secrets)
-app.get('/api/accounts', async (_req, res) => {
+/* ==================== AUTH & TELEGRAM OTP ROUTES ==================== */
+
+app.get('/api/auth/config', (_req, res) => {
+  const tg = getTelegramConfig();
+  return res.json({
+    ok: true,
+    telegramConfigured: tg.configured,
+    botUsername: tg.botUsername || '',
+  });
+});
+
+app.post('/api/auth/otp/send', async (req, res) => {
   try {
-    const accounts = await getAccountsWithCounts();
+    const { countryCode, phone, purpose = 'signup', telegramChatId = '' } = req.body || {};
+    const { phone: cleanPhone, phoneE164, digitsOnly } = normalizePhone(countryCode, phone);
+
+    if (cleanPhone.length < 6 || cleanPhone.length > 15) {
+      return res.status(400).json({ ok: false, error: 'Enter a valid phone number (6–15 digits).' });
+    }
+
+    const tg = getTelegramConfig();
+    if (!tg.configured) {
+      return res.status(503).json({
+        ok: false,
+        error:
+          'Telegram OTP Bot is not configured on the server yet. Add TELEGRAM_BOT_TOKEN and TELEGRAM_BOT_USERNAME in Render Environment Variables.',
+      });
+    }
+
+    const existingUser = await getUserByPhone(phoneE164);
+
+    if (purpose === 'signup' && existingUser) {
+      return res.status(409).json({
+        ok: false,
+        error: 'An account with this phone number already exists. Please Sign In instead.',
+      });
+    }
+    if ((purpose === 'login' || purpose === 'reset') && !existingUser) {
+      return res.status(404).json({
+        ok: false,
+        error: 'No account found with this phone number. Please Create Account first.',
+      });
+    }
+
+    // Resolve Telegram Chat ID: explicit > saved on user > live getUpdates deep-link match
+    let resolvedChatId = String(telegramChatId || '').trim();
+    if (!resolvedChatId && existingUser?.telegram_chat_id) {
+      resolvedChatId = String(existingUser.telegram_chat_id).trim();
+    }
+    if (!resolvedChatId) {
+      resolvedChatId = (await resolveTelegramChatIdForPhone(digitsOnly)) || '';
+    }
+
+    if (!resolvedChatId) {
+      return res.status(400).json({
+        ok: false,
+        needsTelegramStart: true,
+        botDeepLink: `https://t.me/${tg.botUsername}?start=phone_${digitsOnly}`,
+        error: `Please tap "Open Telegram Bot" (@${tg.botUsername}) and press Start first so Telegram can deliver your OTP.`,
+      });
+    }
+
+    // Save chat ID if user exists and didn't have one yet
+    if (existingUser && existingUser.telegram_chat_id !== resolvedChatId) {
+      await updateUserTelegramChatId(existingUser.id, resolvedChatId, new Date().toISOString());
+    }
+
+    const otp = generateSixDigitOtp();
+    const expiresAt = new Date(Date.now() + 5 * 60 * 1000).toISOString();
+
+    await sendTelegramOtpMessage({
+      chatId: resolvedChatId,
+      otp,
+      purpose,
+      phoneE164,
+    });
+
+    await createOtpCode({
+      phoneE164,
+      purpose,
+      codeHash: hashOtp(phoneE164, purpose, otp),
+      telegramChatId: resolvedChatId,
+      expiresAt,
+    });
+
+    return res.json({
+      ok: true,
+      message: `6-digit OTP sent to your Telegram via @${tg.botUsername}. Valid for 5 minutes.`,
+      botUsername: tg.botUsername,
+    });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err.message || 'Could not send Telegram OTP.' });
+  }
+});
+
+app.post('/api/auth/signup', async (req, res) => {
+  try {
+    const { fullName, countryCode, phone, password, otp } = req.body || {};
+    const cleanName = String(fullName || '').trim();
+    const { countryCode: cleanCode, phone: cleanPhone, phoneE164 } = normalizePhone(
+      countryCode,
+      phone
+    );
+
+    if (!cleanName) {
+      return res.status(400).json({ ok: false, error: 'Full Name is required.' });
+    }
+    if (cleanPhone.length < 6 || cleanPhone.length > 15) {
+      return res.status(400).json({ ok: false, error: 'Enter a valid phone number.' });
+    }
+    if (!password || String(password).length < 6) {
+      return res.status(400).json({ ok: false, error: 'Password must be at least 6 characters.' });
+    }
+    if (!otp || String(otp).trim().length !== 6) {
+      return res.status(400).json({ ok: false, error: 'Enter the 6-digit OTP sent to your Telegram.' });
+    }
+
+    const existing = await getUserByPhone(phoneE164);
+    if (existing) {
+      return res.status(409).json({
+        ok: false,
+        error: 'This phone number is already registered. Please sign in.',
+      });
+    }
+
+    const otpRow = await verifyAndConsumeOtp({
+      phoneE164,
+      purpose: 'signup',
+      codeHash: hashOtp(phoneE164, 'signup', otp),
+    });
+    if (!otpRow) {
+      return res.status(400).json({
+        ok: false,
+        error: 'Invalid or expired Telegram OTP. Please request a new OTP.',
+      });
+    }
+
+    const now = new Date().toISOString();
+    const userObj = {
+      id: crypto.randomUUID(),
+      full_name: cleanName,
+      country_code: cleanCode,
+      phone: cleanPhone,
+      phone_e164: phoneE164,
+      password_hash: hashPassword(password),
+      telegram_chat_id: otpRow.telegram_chat_id || '',
+      created_at: now,
+      updated_at: now,
+    };
+
+    await createUser(userObj);
+    const session = await issueSession(userObj);
+    return res.status(201).json({ ok: true, ...session });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err.message || 'Signup failed.' });
+  }
+});
+
+app.post('/api/auth/login', async (req, res) => {
+  try {
+    const { countryCode, phone, password, otp, method = 'password' } = req.body || {};
+    const { phone: cleanPhone, phoneE164 } = normalizePhone(countryCode, phone);
+
+    if (cleanPhone.length < 6) {
+      return res.status(400).json({ ok: false, error: 'Enter a valid phone number.' });
+    }
+
+    const user = await getUserByPhone(phoneE164);
+    if (!user) {
+      return res.status(401).json({ ok: false, error: 'Invalid phone number or credentials.' });
+    }
+
+    if (method === 'otp') {
+      if (!otp || String(otp).trim().length !== 6) {
+        return res.status(400).json({ ok: false, error: 'Enter the 6-digit OTP from Telegram.' });
+      }
+      const otpRow = await verifyAndConsumeOtp({
+        phoneE164,
+        purpose: 'login',
+        codeHash: hashOtp(phoneE164, 'login', otp),
+      });
+      if (!otpRow) {
+        return res.status(401).json({ ok: false, error: 'Invalid or expired Telegram OTP.' });
+      }
+    } else {
+      if (!password || !verifyPassword(password, user.password_hash)) {
+        return res.status(401).json({ ok: false, error: 'Invalid phone number or password.' });
+      }
+    }
+
+    const session = await issueSession(user);
+    return res.json({ ok: true, ...session });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err.message || 'Login failed.' });
+  }
+});
+
+app.post('/api/auth/reset-password', async (req, res) => {
+  try {
+    const { countryCode, phone, otp, newPassword } = req.body || {};
+    const { phone: cleanPhone, phoneE164 } = normalizePhone(countryCode, phone);
+
+    if (cleanPhone.length < 6) {
+      return res.status(400).json({ ok: false, error: 'Enter a valid phone number.' });
+    }
+    if (!newPassword || String(newPassword).length < 6) {
+      return res
+        .status(400)
+        .json({ ok: false, error: 'New password must be at least 6 characters.' });
+    }
+    if (!otp || String(otp).trim().length !== 6) {
+      return res.status(400).json({ ok: false, error: 'Enter the 6-digit OTP from Telegram.' });
+    }
+
+    const user = await getUserByPhone(phoneE164);
+    if (!user) {
+      return res.status(404).json({ ok: false, error: 'Account not found for this phone number.' });
+    }
+
+    const otpRow = await verifyAndConsumeOtp({
+      phoneE164,
+      purpose: 'reset',
+      codeHash: hashOtp(phoneE164, 'reset', otp),
+    });
+    if (!otpRow) {
+      return res.status(400).json({ ok: false, error: 'Invalid or expired Telegram OTP.' });
+    }
+
+    await updateUserPassword(user.id, hashPassword(newPassword), new Date().toISOString());
+    await deleteAllUserSessions(user.id);
+
+    return res.json({
+      ok: true,
+      message: 'Password updated successfully. You can now sign in with your new password.',
+    });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err.message || 'Password reset failed.' });
+  }
+});
+
+app.get('/api/auth/me', requireAuth, (req, res) => {
+  return res.json({ ok: true, user: req.user });
+});
+
+app.post('/api/auth/logout', async (req, res) => {
+  try {
+    const token = extractBearerToken(req);
+    if (token) {
+      await deleteSession(hashSessionToken(token));
+    }
+    return res.json({ ok: true });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+/* ==================== PROTECTED BROKER & ACCOUNT ROUTES ==================== */
+
+app.get('/api/accounts', requireAuth, async (req, res) => {
+  try {
+    const accounts = await getAccountsWithCounts(req.user.id);
     res.json({ ok: true, accounts });
   } catch (err) {
     res.status(500).json({ ok: false, error: err.message });
   }
 });
 
-// Get single account + trades + open positions
-app.get('/api/accounts/:id', async (req, res) => {
+app.get('/api/accounts/:id', requireAuth, async (req, res) => {
   try {
-    const payload = await getAccountFull(req.params.id);
+    const payload = await getAccountFull(req.params.id, req.user.id);
     if (!payload) {
       return res.status(404).json({ ok: false, error: 'Account not found' });
     }
@@ -74,8 +394,7 @@ app.get('/api/accounts/:id', async (req, res) => {
   }
 });
 
-// Create an import-only account (for CSV / MT5 HTML statement upload)
-app.post('/api/accounts', async (req, res) => {
+app.post('/api/accounts', requireAuth, async (req, res) => {
   const {
     nickname,
     accountNumber = 'IMPORT',
@@ -94,6 +413,7 @@ app.post('/api/accounts', async (req, res) => {
     const id = crypto.randomUUID();
     await insertAccount({
       id,
+      user_id: req.user.id,
       nickname: cleanNickname,
       broker: 'Exness',
       account_number: String(accountNumber).trim() || 'IMPORT',
@@ -105,17 +425,16 @@ app.post('/api/accounts', async (req, res) => {
       updated_at: now,
     });
 
-    const full = await getAccountFull(id);
+    const full = await getAccountFull(id, req.user.id);
     return res.status(201).json({ ok: true, ...full });
   } catch (err) {
     return res.status(500).json({ ok: false, error: err.message });
   }
 });
 
-// Delete account (cascades trades and positions)
-app.delete('/api/accounts/:id', async (req, res) => {
+app.delete('/api/accounts/:id', requireAuth, async (req, res) => {
   try {
-    const deleted = await deleteAccountById(req.params.id);
+    const deleted = await deleteAccountById(req.params.id, req.user.id);
     if (!deleted) {
       return res.status(404).json({ ok: false, error: 'Account not found' });
     }
@@ -125,8 +444,7 @@ app.delete('/api/accounts/:id', async (req, res) => {
   }
 });
 
-// Connect Exness account via official API Key + Ed25519 Secret
-app.post('/api/brokers/exness/connect', async (req, res) => {
+app.post('/api/brokers/exness/connect', requireAuth, async (req, res) => {
   const {
     nickname,
     environment = 'Real',
@@ -176,6 +494,7 @@ app.post('/api/brokers/exness/connect', async (req, res) => {
 
     await insertAccount({
       id,
+      user_id: req.user.id,
       nickname: String(nickname).trim(),
       broker: 'Exness',
       account_number: String(accountNumber).trim(),
@@ -200,7 +519,7 @@ app.post('/api/brokers/exness/connect', async (req, res) => {
 
     await upsertTradesAndPositions(id, result.trades, result.positions, true);
 
-    const full = await getAccountFull(id);
+    const full = await getAccountFull(id, req.user.id);
     return res.status(201).json({
       ok: true,
       ...full,
@@ -215,10 +534,9 @@ app.post('/api/brokers/exness/connect', async (req, res) => {
   }
 });
 
-// Manual Resync for an active account
-app.post('/api/accounts/:id/sync', async (req, res) => {
+app.post('/api/accounts/:id/sync', requireAuth, async (req, res) => {
   try {
-    const account = await getAccountRaw(req.params.id);
+    const account = await getAccountRaw(req.params.id, req.user.id);
     if (!account) {
       return res.status(404).json({ ok: false, error: 'Account not found.' });
     }
@@ -256,7 +574,7 @@ app.post('/api/accounts/:id/sync', async (req, res) => {
     await updateAccountAfterSync(account.id, result.accountMeta, now);
     await upsertTradesAndPositions(account.id, result.trades, result.positions, true);
 
-    const full = await getAccountFull(account.id);
+    const full = await getAccountFull(account.id, req.user.id);
     return res.json({
       ok: true,
       ...full,
@@ -271,10 +589,9 @@ app.post('/api/accounts/:id/sync', async (req, res) => {
   }
 });
 
-// Import parsed trades (from CSV / MT5 HTML / TSV / JSON) into DB
-app.post('/api/accounts/:id/import', async (req, res) => {
+app.post('/api/accounts/:id/import', requireAuth, async (req, res) => {
   try {
-    const account = await getAccountRaw(req.params.id);
+    const account = await getAccountRaw(req.params.id, req.user.id);
     if (!account) {
       return res.status(404).json({ ok: false, error: 'Account not found.' });
     }
@@ -314,7 +631,7 @@ app.post('/api/accounts/:id/import', async (req, res) => {
     const importedNetPnl = Number(
       normalizedTrades.reduce((sum, t) => sum + (Number(t.profit) || 0), 0).toFixed(2)
     );
-    const full = await getAccountFull(account.id);
+    const full = await getAccountFull(account.id, req.user.id);
 
     return res.json({
       ok: true,
@@ -328,7 +645,8 @@ app.post('/api/accounts/:id/import', async (req, res) => {
   }
 });
 
-// OAuth2 PKCE pending state store (10-minute TTL)
+/* ==================== OAUTH PARTNER ROUTES ==================== */
+
 const oauthPendingStates = new Map();
 const OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
 
@@ -361,7 +679,7 @@ function getOAuthConfig() {
   };
 }
 
-app.get('/api/brokers/exness/oauth/status', (_req, res) => {
+app.get('/api/brokers/exness/oauth/status', requireAuth, (_req, res) => {
   const cfg = getOAuthConfig();
   return res.json({
     ok: true,
@@ -372,7 +690,7 @@ app.get('/api/brokers/exness/oauth/status', (_req, res) => {
   });
 });
 
-app.get('/api/brokers/exness/oauth/authorize', (req, res) => {
+app.get('/api/brokers/exness/oauth/authorize', requireAuth, (req, res) => {
   cleanupExpiredOAuthStates();
   const cfg = getOAuthConfig();
   if (!cfg.configured) {
@@ -405,6 +723,7 @@ app.get('/api/brokers/exness/oauth/authorize', (req, res) => {
   oauthPendingStates.set(state, {
     codeVerifier,
     redirectUri,
+    userId: req.user.id,
     createdAt: Date.now(),
   });
 
@@ -426,7 +745,7 @@ app.get('/api/brokers/exness/oauth/authorize', (req, res) => {
   });
 });
 
-app.post('/api/brokers/exness/oauth/callback', async (req, res) => {
+app.post('/api/brokers/exness/oauth/callback', requireAuth, async (req, res) => {
   cleanupExpiredOAuthStates();
   const cfg = getOAuthConfig();
   if (!cfg.configured) {
@@ -498,6 +817,7 @@ app.post('/api/brokers/exness/oauth/callback', async (req, res) => {
 
     await insertAccount({
       id,
+      user_id: req.user.id,
       nickname: `Exness OAuth (${accountNumber})`,
       broker: 'Exness',
       account_number: accountNumber,
@@ -513,7 +833,7 @@ app.post('/api/brokers/exness/oauth/callback', async (req, res) => {
       updated_at: now,
     });
 
-    const full = await getAccountFull(id);
+    const full = await getAccountFull(id, req.user.id);
     return res.status(201).json({
       ok: true,
       configured: true,

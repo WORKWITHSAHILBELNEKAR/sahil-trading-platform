@@ -26,6 +26,12 @@ export function getDbPath() {
   return path.join(ROOT_DIR, 'data', 'journal.db');
 }
 
+export function sanitizeUserRow(row) {
+  if (!row) return null;
+  const { password_hash: _p, ...safe } = row;
+  return safe;
+}
+
 export function sanitizeAccountRow(row) {
   if (!row) return null;
   const { api_key_enc: _k, api_secret_enc: _s, ...safe } = row;
@@ -74,14 +80,46 @@ export async function initDb() {
     dbMode = 'postgres';
     pgPool = new Pool({
       connectionString: databaseUrl,
-      ssl: databaseUrl.includes('localhost') || databaseUrl.includes('127.0.0.1')
-        ? false
-        : { rejectUnauthorized: false },
+      ssl:
+        databaseUrl.includes('localhost') || databaseUrl.includes('127.0.0.1')
+          ? false
+          : { rejectUnauthorized: false },
     });
 
     await pgPool.query(`
+      CREATE TABLE IF NOT EXISTS users (
+        id TEXT PRIMARY KEY,
+        full_name TEXT NOT NULL,
+        country_code TEXT NOT NULL,
+        phone TEXT NOT NULL,
+        phone_e164 TEXT UNIQUE NOT NULL,
+        password_hash TEXT NOT NULL,
+        telegram_chat_id TEXT DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS otp_codes (
+        id TEXT PRIMARY KEY,
+        phone_e164 TEXT NOT NULL,
+        purpose TEXT NOT NULL,
+        code_hash TEXT NOT NULL,
+        telegram_chat_id TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        used INTEGER DEFAULT 0,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS sessions (
+        token_hash TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        expires_at TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
       CREATE TABLE IF NOT EXISTS accounts (
         id TEXT PRIMARY KEY,
+        user_id TEXT DEFAULT NULL,
         nickname TEXT NOT NULL,
         broker TEXT NOT NULL DEFAULT 'Exness',
         account_number TEXT NOT NULL,
@@ -103,6 +141,8 @@ export async function initDb() {
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
+
+      ALTER TABLE accounts ADD COLUMN IF NOT EXISTS user_id TEXT DEFAULT NULL;
 
       CREATE TABLE IF NOT EXISTS trades (
         id TEXT PRIMARY KEY,
@@ -141,6 +181,8 @@ export async function initDb() {
 
       CREATE INDEX IF NOT EXISTS idx_trades_account_close ON trades(account_id, close_time DESC);
       CREATE INDEX IF NOT EXISTS idx_positions_account ON positions(account_id);
+      CREATE INDEX IF NOT EXISTS idx_accounts_user ON accounts(user_id);
+      CREATE INDEX IF NOT EXISTS idx_otp_phone ON otp_codes(phone_e164, purpose, created_at DESC);
     `);
 
     console.log('[Sahil Trading Platform] Connected to permanent PostgreSQL database.');
@@ -158,8 +200,39 @@ export async function initDb() {
   sqliteDb.pragma('foreign_keys = ON');
 
   sqliteDb.exec(`
+    CREATE TABLE IF NOT EXISTS users (
+      id TEXT PRIMARY KEY,
+      full_name TEXT NOT NULL,
+      country_code TEXT NOT NULL,
+      phone TEXT NOT NULL,
+      phone_e164 TEXT UNIQUE NOT NULL,
+      password_hash TEXT NOT NULL,
+      telegram_chat_id TEXT DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS otp_codes (
+      id TEXT PRIMARY KEY,
+      phone_e164 TEXT NOT NULL,
+      purpose TEXT NOT NULL,
+      code_hash TEXT NOT NULL,
+      telegram_chat_id TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      used INTEGER DEFAULT 0,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS sessions (
+      token_hash TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      expires_at TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS accounts (
       id TEXT PRIMARY KEY,
+      user_id TEXT DEFAULT NULL,
       nickname TEXT NOT NULL,
       broker TEXT NOT NULL DEFAULT 'Exness',
       account_number TEXT NOT NULL,
@@ -222,7 +295,185 @@ export async function initDb() {
     CREATE INDEX IF NOT EXISTS idx_trades_account_close ON trades(account_id, close_time DESC);
     CREATE INDEX IF NOT EXISTS idx_positions_account ON positions(account_id);
   `);
+
+  // Ensure user_id column exists on pre-existing SQLite DBs
+  const cols = sqliteDb.prepare("PRAGMA table_info(accounts)").all();
+  if (!cols.some((c) => c.name === 'user_id')) {
+    sqliteDb.exec('ALTER TABLE accounts ADD COLUMN user_id TEXT DEFAULT NULL');
+  }
 }
+
+/* ==================== USERS, OTP & SESSIONS ==================== */
+
+export async function getUserByPhone(phoneE164) {
+  if (dbMode === 'postgres') {
+    const r = await pgPool.query('SELECT * FROM users WHERE phone_e164 = $1', [phoneE164]);
+    return r.rows[0] || null;
+  }
+  return sqliteDb.prepare('SELECT * FROM users WHERE phone_e164 = ?').get(phoneE164) || null;
+}
+
+export async function getUserById(id) {
+  if (dbMode === 'postgres') {
+    const r = await pgPool.query('SELECT * FROM users WHERE id = $1', [id]);
+    return r.rows[0] || null;
+  }
+  return sqliteDb.prepare('SELECT * FROM users WHERE id = ?').get(id) || null;
+}
+
+export async function createUser(u) {
+  const params = [
+    u.id,
+    u.full_name,
+    u.country_code,
+    u.phone,
+    u.phone_e164,
+    u.password_hash,
+    u.telegram_chat_id || '',
+    u.created_at,
+    u.updated_at,
+  ];
+  if (dbMode === 'postgres') {
+    await pgPool.query(
+      `INSERT INTO users (id, full_name, country_code, phone, phone_e164, password_hash, telegram_chat_id, created_at, updated_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+      params
+    );
+    return;
+  }
+  sqliteDb
+    .prepare(
+      `INSERT INTO users (id, full_name, country_code, phone, phone_e164, password_hash, telegram_chat_id, created_at, updated_at)
+       VALUES (?,?,?,?,?,?,?,?,?)`
+    )
+    .run(...params);
+}
+
+export async function updateUserPassword(userId, passwordHash, now) {
+  if (dbMode === 'postgres') {
+    await pgPool.query('UPDATE users SET password_hash = $1, updated_at = $2 WHERE id = $3', [
+      passwordHash,
+      now,
+      userId,
+    ]);
+    return;
+  }
+  sqliteDb
+    .prepare('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?')
+    .run(passwordHash, now, userId);
+}
+
+export async function updateUserTelegramChatId(userId, chatId, now) {
+  if (dbMode === 'postgres') {
+    await pgPool.query('UPDATE users SET telegram_chat_id = $1, updated_at = $2 WHERE id = $3', [
+      String(chatId),
+      now,
+      userId,
+    ]);
+    return;
+  }
+  sqliteDb
+    .prepare('UPDATE users SET telegram_chat_id = ?, updated_at = ? WHERE id = ?')
+    .run(String(chatId), now, userId);
+}
+
+export async function createOtpCode({ phoneE164, purpose, codeHash, telegramChatId, expiresAt }) {
+  const id = crypto.randomUUID();
+  const now = new Date().toISOString();
+  if (dbMode === 'postgres') {
+    await pgPool.query(
+      `INSERT INTO otp_codes (id, phone_e164, purpose, code_hash, telegram_chat_id, expires_at, used, created_at)
+       VALUES ($1,$2,$3,$4,$5,$6,0,$7)`,
+      [id, phoneE164, purpose, codeHash, String(telegramChatId), expiresAt, now]
+    );
+    return id;
+  }
+  sqliteDb
+    .prepare(
+      `INSERT INTO otp_codes (id, phone_e164, purpose, code_hash, telegram_chat_id, expires_at, used, created_at)
+       VALUES (?,?,?,?,?,?,0,?)`
+    )
+    .run(id, phoneE164, purpose, codeHash, String(telegramChatId), expiresAt, now);
+  return id;
+}
+
+export async function verifyAndConsumeOtp({ phoneE164, purpose, codeHash }) {
+  const nowIso = new Date().toISOString();
+  if (dbMode === 'postgres') {
+    const r = await pgPool.query(
+      `SELECT * FROM otp_codes
+       WHERE phone_e164 = $1 AND purpose = $2 AND code_hash = $3 AND used = 0 AND expires_at > $4
+       ORDER BY created_at DESC LIMIT 1`,
+      [phoneE164, purpose, codeHash, nowIso]
+    );
+    const row = r.rows[0];
+    if (!row) return null;
+    await pgPool.query('UPDATE otp_codes SET used = 1 WHERE id = $1', [row.id]);
+    return row;
+  }
+  const row = sqliteDb
+    .prepare(
+      `SELECT * FROM otp_codes
+       WHERE phone_e164 = ? AND purpose = ? AND code_hash = ? AND used = 0 AND expires_at > ?
+       ORDER BY created_at DESC LIMIT 1`
+    )
+    .get(phoneE164, purpose, codeHash, nowIso);
+  if (!row) return null;
+  sqliteDb.prepare('UPDATE otp_codes SET used = 1 WHERE id = ?').run(row.id);
+  return row;
+}
+
+export async function createSession({ tokenHash, userId, expiresAt }) {
+  const now = new Date().toISOString();
+  if (dbMode === 'postgres') {
+    await pgPool.query(
+      'INSERT INTO sessions (token_hash, user_id, expires_at, created_at) VALUES ($1,$2,$3,$4)',
+      [tokenHash, userId, expiresAt, now]
+    );
+    return;
+  }
+  sqliteDb
+    .prepare('INSERT INTO sessions (token_hash, user_id, expires_at, created_at) VALUES (?,?,?,?)')
+    .run(tokenHash, userId, expiresAt, now);
+}
+
+export async function getSessionUser(tokenHash) {
+  const nowIso = new Date().toISOString();
+  if (dbMode === 'postgres') {
+    const r = await pgPool.query(
+      `SELECT u.* FROM sessions s JOIN users u ON u.id = s.user_id
+       WHERE s.token_hash = $1 AND s.expires_at > $2`,
+      [tokenHash, nowIso]
+    );
+    return r.rows[0] || null;
+  }
+  return (
+    sqliteDb
+      .prepare(
+        `SELECT u.* FROM sessions s JOIN users u ON u.id = s.user_id
+         WHERE s.token_hash = ? AND s.expires_at > ?`
+      )
+      .get(tokenHash, nowIso) || null
+  );
+}
+
+export async function deleteSession(tokenHash) {
+  if (dbMode === 'postgres') {
+    await pgPool.query('DELETE FROM sessions WHERE token_hash = $1', [tokenHash]);
+    return;
+  }
+  sqliteDb.prepare('DELETE FROM sessions WHERE token_hash = ?').run(tokenHash);
+}
+
+export async function deleteAllUserSessions(userId) {
+  if (dbMode === 'postgres') {
+    await pgPool.query('DELETE FROM sessions WHERE user_id = $1', [userId]);
+    return;
+  }
+  sqliteDb.prepare('DELETE FROM sessions WHERE user_id = ?').run(userId);
+}
+
+/* ==================== ACCOUNTS, TRADES & POSITIONS ==================== */
 
 export async function countAccounts() {
   if (dbMode === 'postgres') {
@@ -233,7 +484,24 @@ export async function countAccounts() {
   return r?.count ?? 0;
 }
 
-export async function getAccountsWithCounts() {
+export async function getAccountsWithCounts(userId = null) {
+  if (userId) {
+    const sqlPg = `
+      SELECT a.*,
+        (SELECT COUNT(*) FROM trades t WHERE t.account_id = a.id AND t.status = 'Closed') AS closed_count,
+        (SELECT COUNT(*) FROM positions p WHERE p.account_id = a.id) AS open_count,
+        (SELECT COALESCE(SUM(t.profit), 0) FROM trades t WHERE t.account_id = a.id AND t.status = 'Closed') AS total_realized_pnl
+      FROM accounts a
+      WHERE a.user_id = $1 OR a.user_id IS NULL
+      ORDER BY a.created_at DESC
+    `;
+    if (dbMode === 'postgres') {
+      const r = await pgPool.query(sqlPg, [userId]);
+      return r.rows.map(sanitizeAccountRow);
+    }
+    return sqliteDb.prepare(sqlPg.replace('$1', '?')).all(userId).map(sanitizeAccountRow);
+  }
+
   const sql = `
     SELECT a.*,
       (SELECT COUNT(*) FROM trades t WHERE t.account_id = a.id AND t.status = 'Closed') AS closed_count,
@@ -249,7 +517,21 @@ export async function getAccountsWithCounts() {
   return sqliteDb.prepare(sql).all().map(sanitizeAccountRow);
 }
 
-export async function getAccountRaw(id) {
+export async function getAccountRaw(id, userId = null) {
+  if (userId) {
+    if (dbMode === 'postgres') {
+      const r = await pgPool.query(
+        'SELECT * FROM accounts WHERE id = $1 AND (user_id = $2 OR user_id IS NULL)',
+        [id, userId]
+      );
+      return r.rows[0] || null;
+    }
+    return (
+      sqliteDb
+        .prepare('SELECT * FROM accounts WHERE id = ? AND (user_id = ? OR user_id IS NULL)')
+        .get(id, userId) || null
+    );
+  }
   if (dbMode === 'postgres') {
     const r = await pgPool.query('SELECT * FROM accounts WHERE id = $1', [id]);
     return r.rows[0] || null;
@@ -257,19 +539,25 @@ export async function getAccountRaw(id) {
   return sqliteDb.prepare('SELECT * FROM accounts WHERE id = ?').get(id) || null;
 }
 
-export async function getAccountFull(id) {
+export async function getAccountFull(id, userId = null) {
+  const whereClausePg = userId
+    ? 'WHERE a.id = $1 AND (a.user_id = $2 OR a.user_id IS NULL)'
+    : 'WHERE a.id = $1';
+  const whereClauseSqlite = userId
+    ? 'WHERE a.id = ? AND (a.user_id = ? OR a.user_id IS NULL)'
+    : 'WHERE a.id = ?';
+
   const accSqlPg = `
     SELECT a.*,
       (SELECT COUNT(*) FROM trades t WHERE t.account_id = a.id AND t.status = 'Closed') AS closed_count,
       (SELECT COUNT(*) FROM positions p WHERE p.account_id = a.id) AS open_count,
       (SELECT COALESCE(SUM(t.profit), 0) FROM trades t WHERE t.account_id = a.id AND t.status = 'Closed') AS total_realized_pnl
     FROM accounts a
-    WHERE a.id = $1
+    ${whereClausePg}
   `;
-  const accSqlSqlite = accSqlPg.replace('$1', '?');
 
   if (dbMode === 'postgres') {
-    const r = await pgPool.query(accSqlPg, [id]);
+    const r = await pgPool.query(accSqlPg, userId ? [id, userId] : [id]);
     if (!r.rows[0]) return null;
     const tradesRes = await pgPool.query(
       'SELECT * FROM trades WHERE account_id = $1 ORDER BY close_time DESC',
@@ -286,7 +574,17 @@ export async function getAccountFull(id) {
     };
   }
 
-  const row = sqliteDb.prepare(accSqlSqlite).get(id);
+  const accSqlSqlite = `
+    SELECT a.*,
+      (SELECT COUNT(*) FROM trades t WHERE t.account_id = a.id AND t.status = 'Closed') AS closed_count,
+      (SELECT COUNT(*) FROM positions p WHERE p.account_id = a.id) AS open_count,
+      (SELECT COALESCE(SUM(t.profit), 0) FROM trades t WHERE t.account_id = a.id AND t.status = 'Closed') AS total_realized_pnl
+    FROM accounts a
+    ${whereClauseSqlite}
+  `;
+  const row = userId
+    ? sqliteDb.prepare(accSqlSqlite).get(id, userId)
+    : sqliteDb.prepare(accSqlSqlite).get(id);
   if (!row) return null;
   const trades = sqliteDb
     .prepare('SELECT * FROM trades WHERE account_id = ? ORDER BY close_time DESC')
@@ -306,6 +604,7 @@ export async function getAccountFull(id) {
 export async function insertAccount(acc) {
   const values = [
     acc.id,
+    acc.user_id ?? null,
     acc.nickname,
     acc.broker || 'Exness',
     acc.account_number,
@@ -331,12 +630,12 @@ export async function insertAccount(acc) {
   if (dbMode === 'postgres') {
     await pgPool.query(
       `INSERT INTO accounts (
-        id, nickname, broker, account_number, environment, server,
+        id, user_id, nickname, broker, account_number, environment, server,
         api_host, discovered_host, api_key_masked, api_key_enc, api_secret_enc,
         connection_type, currency, balance, equity, margin, free_margin, floating_pnl,
         last_synced_at, created_at, updated_at
       ) VALUES (
-        $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21
+        $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22
       )`,
       values
     );
@@ -346,11 +645,11 @@ export async function insertAccount(acc) {
   sqliteDb
     .prepare(
       `INSERT INTO accounts (
-        id, nickname, broker, account_number, environment, server,
+        id, user_id, nickname, broker, account_number, environment, server,
         api_host, discovered_host, api_key_masked, api_key_enc, api_secret_enc,
         connection_type, currency, balance, equity, margin, free_margin, floating_pnl,
         last_synced_at, created_at, updated_at
-      ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+      ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
     )
     .run(...values);
 }
@@ -422,7 +721,20 @@ export async function updateAccountBalanceAfterImport(id, balance, equity, now) 
     .run(Number(balance) || 0, Number(equity) || 0, now, now, id);
 }
 
-export async function deleteAccountById(id) {
+export async function deleteAccountById(id, userId = null) {
+  if (userId) {
+    if (dbMode === 'postgres') {
+      const r = await pgPool.query(
+        'DELETE FROM accounts WHERE id = $1 AND (user_id = $2 OR user_id IS NULL)',
+        [id, userId]
+      );
+      return r.rowCount > 0;
+    }
+    const r = sqliteDb
+      .prepare('DELETE FROM accounts WHERE id = ? AND (user_id = ? OR user_id IS NULL)')
+      .run(id, userId);
+    return r.changes > 0;
+  }
   if (dbMode === 'postgres') {
     const r = await pgPool.query('DELETE FROM accounts WHERE id = $1', [id]);
     return r.rowCount > 0;

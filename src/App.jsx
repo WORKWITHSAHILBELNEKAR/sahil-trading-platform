@@ -23,7 +23,7 @@ import TradeLogPage from './pages/TradeLogPage.jsx';
 import ReportsPage from './pages/ReportsPage.jsx';
 import { formatCurrency, formatDateTime } from './utils/format.js';
 
-const AUTH_STORAGE_KEY = 'stp_auth_session_v1';
+const AUTH_STORAGE_KEY = 'stp_auth_session_v2';
 const ACTIVE_ACCOUNT_KEY = 'stp_active_account_v1';
 const DATE_RANGE_KEY = 'stp_date_range_v1';
 
@@ -89,8 +89,48 @@ export function filterTradesByDateRange(trades, dateFilter) {
 
 export default function App() {
   const [session, setSession] = useState(() => loadSavedJson(AUTH_STORAGE_KEY, null));
+  const [authChecking, setAuthChecking] = useState(Boolean(loadSavedJson(AUTH_STORAGE_KEY, null)?.token));
   const [activePage, setActivePage] = useState('connections');
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+
+  const authFetch = useCallback(
+    (url, options = {}) => {
+      const token = session?.token || '';
+      const headers = {
+        ...(options.headers || {}),
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      };
+      return fetch(url, { ...options, headers });
+    },
+    [session?.token]
+  );
+
+  // Validate saved session token against backend on startup
+  useEffect(() => {
+    if (!session?.token) {
+      setAuthChecking(false);
+      return;
+    }
+    fetch('/api/auth/me', {
+      headers: { Authorization: `Bearer ${session.token}` },
+    })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (data?.ok && data.user) {
+          const updated = { token: session.token, user: data.user };
+          localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(updated));
+          setSession(updated);
+        } else {
+          localStorage.removeItem(AUTH_STORAGE_KEY);
+          setSession(null);
+        }
+      })
+      .catch(() => {
+        // Keep session on transient network failure
+      })
+      .finally(() => setAuthChecking(false));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const [backendHealth, setBackendHealth] = useState({ ok: false, checked: false });
   const [accounts, setAccounts] = useState([]);
@@ -129,7 +169,7 @@ export default function App() {
       if (err) {
         setOauthNotice(`Exness OAuth returned an error: ${err}`);
       } else if (code) {
-        fetch('/api/brokers/exness/oauth/callback', {
+        authFetch('/api/brokers/exness/oauth/callback', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ code, state, redirect_uri: redirectUri }),
@@ -167,32 +207,36 @@ export default function App() {
     }
   }, []);
 
-  const loadAccountDetails = useCallback(async (accountId) => {
-    if (!accountId) {
-      setActiveTrades([]);
-      setActivePositions([]);
-      return;
-    }
-    try {
-      const res = await fetch(`/api/accounts/${accountId}`);
-      if (!res.ok) {
+  const loadAccountDetails = useCallback(
+    async (accountId) => {
+      if (!accountId || !session?.token) {
         setActiveTrades([]);
         setActivePositions([]);
         return;
       }
-      const data = await res.json();
-      setActiveTrades(Array.isArray(data.trades) ? data.trades : []);
-      setActivePositions(Array.isArray(data.positions) ? data.positions : []);
-    } catch {
-      setActiveTrades([]);
-      setActivePositions([]);
-    }
-  }, []);
+      try {
+        const res = await authFetch(`/api/accounts/${accountId}`);
+        if (!res.ok) {
+          setActiveTrades([]);
+          setActivePositions([]);
+          return;
+        }
+        const data = await res.json();
+        setActiveTrades(Array.isArray(data.trades) ? data.trades : []);
+        setActivePositions(Array.isArray(data.positions) ? data.positions : []);
+      } catch {
+        setActiveTrades([]);
+        setActivePositions([]);
+      }
+    },
+    [authFetch, session?.token]
+  );
 
   const loadAccounts = useCallback(
     async (preferredAccountId = undefined, autoNavigate = false) => {
+      if (!session?.token) return [];
       try {
-        const res = await fetch('/api/accounts');
+        const res = await authFetch('/api/accounts');
         if (!res.ok) return [];
         const data = await res.json();
         const list = Array.isArray(data.accounts) ? data.accounts : [];
@@ -222,16 +266,16 @@ export default function App() {
         return [];
       }
     },
-    [activeAccountId, loadAccountDetails]
+    [activeAccountId, authFetch, loadAccountDetails, session?.token]
   );
 
   // Initial load when authenticated
   useEffect(() => {
-    if (!session) return;
+    if (!session?.token) return;
     checkHealth();
     loadAccounts(undefined, true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [session]);
+  }, [session?.token]);
 
   const activeAccount = useMemo(
     () => accounts.find((a) => a.id === activeAccountId) || null,
@@ -243,14 +287,22 @@ export default function App() {
     [activeTrades, dateFilter]
   );
 
-  const handleLoginSuccess = (userObj) => {
-    localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(userObj));
-    setSession(userObj);
+  const handleLoginSuccess = (sessionObj) => {
+    localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(sessionObj));
+    setSession(sessionObj);
   };
 
-  const handleLogout = () => {
+  const handleLogout = async () => {
+    try {
+      await authFetch('/api/auth/logout', { method: 'POST' });
+    } catch {
+      // ignore network error on logout
+    }
     localStorage.removeItem(AUTH_STORAGE_KEY);
     setSession(null);
+    setAccounts([]);
+    setActiveTrades([]);
+    setActivePositions([]);
     setAccountDropdownOpen(false);
     setSyncBanner(null);
   };
@@ -268,7 +320,7 @@ export default function App() {
     setSyncing(true);
     setSyncBanner(null);
     try {
-      const res = await fetch(`/api/accounts/${activeAccount.id}/sync`, { method: 'POST' });
+      const res = await authFetch(`/api/accounts/${activeAccount.id}/sync`, { method: 'POST' });
       const data = await res.json();
       if (!res.ok || !data.ok) {
         setSyncBanner({
@@ -292,7 +344,15 @@ export default function App() {
     }
   };
 
-  if (!session) {
+  if (authChecking) {
+    return (
+      <div className="min-h-screen bg-slate-50 flex items-center justify-center text-xs text-slate-500">
+        Verifying session...
+      </div>
+    );
+  }
+
+  if (!session?.token) {
     return <LoginPage onLoginSuccess={handleLoginSuccess} />;
   }
 
@@ -363,8 +423,12 @@ export default function App() {
         <div className="p-3 border-t border-slate-100">
           {!sidebarCollapsed && (
             <div className="px-3 py-2 mb-1">
-              <p className="text-xs font-semibold text-slate-800 truncate">{session.name}</p>
-              <p className="text-[11px] text-slate-400 truncate">{session.email}</p>
+              <p className="text-xs font-semibold text-slate-800 truncate">
+                {session.user?.full_name || 'Trader'}
+              </p>
+              <p className="text-[11px] text-slate-400 truncate">
+                {session.user?.phone_e164 || ''}
+              </p>
             </div>
           )}
           <button
@@ -564,6 +628,7 @@ export default function App() {
               onSelectAccountAndGoDashboard={(id) => handleSelectAccount(id, true)}
               onAccountsChanged={(newId) => loadAccounts(newId, false)}
               oauthNotice={oauthNotice}
+              authFetch={authFetch}
             />
           )}
 

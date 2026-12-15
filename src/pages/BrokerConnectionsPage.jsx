@@ -40,6 +40,7 @@ export default function BrokerConnectionsPage({
   onSelectAccountAndGoDashboard,
   onAccountsChanged,
   oauthNotice,
+  authFetch = fetch,
 }) {
   const [activeTab, setActiveTab] = useState('api_key'); // 'api_key' | 'import' | 'oauth'
 
@@ -85,11 +86,11 @@ export default function BrokerConnectionsPage({
   }, [oauthNotice]);
 
   useEffect(() => {
-    fetch('/api/brokers/exness/oauth/status')
+    authFetch('/api/brokers/exness/oauth/status')
       .then((r) => r.json())
       .then((d) => setOauthServerConfig({ checked: true, configured: Boolean(d.configured) }))
       .catch(() => setOauthServerConfig({ checked: true, configured: false }));
-  }, []);
+  }, [authFetch]);
 
   // Delete confirmation state
   const [confirmDeleteId, setConfirmDeleteId] = useState(null);
@@ -106,7 +107,7 @@ export default function BrokerConnectionsPage({
     setDiagnostics([]);
 
     try {
-      const res = await fetch('/api/brokers/exness/connect', {
+      const res = await authFetch('/api/brokers/exness/connect', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -164,7 +165,7 @@ export default function BrokerConnectionsPage({
       if (!targetAccountId || targetAccountId === 'new' || !accountExists) {
         const autoNickname =
           newImportNickname.trim() || `Exness ${newImportEnv} (Imported)`;
-        const createRes = await fetch('/api/accounts', {
+        const createRes = await authFetch('/api/accounts', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -182,7 +183,7 @@ export default function BrokerConnectionsPage({
         setImportAccountId(targetAccountId);
       }
 
-      const impRes = await fetch(`/api/accounts/${targetAccountId}/import`, {
+      const impRes = await authFetch(`/api/accounts/${targetAccountId}/import`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ trades: parsedTrades }),
@@ -235,7 +236,7 @@ export default function BrokerConnectionsPage({
   const handleDeleteAccount = async (id) => {
     setDeletingId(id);
     try {
-      const res = await fetch(`/api/accounts/${id}`, { method: 'DELETE' });
+      const res = await authFetch(`/api/accounts/${id}`, { method: 'DELETE' });
       if (res.ok) {
         setConfirmDeleteId(null);
         await onAccountsChanged(null);
@@ -259,7 +260,7 @@ export default function BrokerConnectionsPage({
     setOauthLoading(true);
     setOauthStatus('');
     try {
-      const res = await fetch(
+      const res = await authFetch(
         `/api/brokers/exness/oauth/authorize?redirect_uri=${encodeURIComponent(redirectUri)}`
       );
       const data = await res.json();

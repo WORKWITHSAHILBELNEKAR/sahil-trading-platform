@@ -8,6 +8,13 @@ import {
 } from '../server/crypto.js';
 import { parseStatement, decodeArrayBuffer } from '../src/utils/statementParser.js';
 import { computeAnalytics } from '../src/utils/analytics.js';
+import {
+  normalizePhone,
+  generateSixDigitOtp,
+  hashOtp,
+  hashPassword,
+  verifyPassword,
+} from '../server/telegramOtp.js';
 
 let passed = 0;
 function test(name, fn) {
@@ -199,6 +206,22 @@ test('Analytics math consistency (PF, Win Rate, Expectancy, Drawdown, Streaks, D
   const winStats = computeAnalytics(allWinsWeekend);
   assert.equal(winStats.profitFactor, Infinity);
   assert.equal(winStats.byDayOfWeek.length, 7, 'Must include Sat-Sun when weekend trade exists');
+});
+
+// 6. Phone Normalization, scrypt Password Hashing, and Telegram 6-Digit OTP Hashing
+test('Phone E.164 normalization, scrypt password hashing, and 6-digit Telegram OTP hashing', () => {
+  const p = normalizePhone('+91', '98765 43210');
+  assert.equal(p.phoneE164, '+919876543210');
+  assert.equal(p.digitsOnly, '919876543210');
+
+  const otp = generateSixDigitOtp();
+  assert.match(otp, /^\d{6}$/, 'OTP must be exactly 6 numeric digits');
+  assert.equal(hashOtp(p.phoneE164, 'signup', otp), hashOtp('+919876543210', 'signup', otp));
+  assert.notEqual(hashOtp(p.phoneE164, 'signup', otp), hashOtp(p.phoneE164, 'reset', otp));
+
+  const pwHash = hashPassword('MyStrongPass@123');
+  assert.equal(verifyPassword('MyStrongPass@123', pwHash), true);
+  assert.equal(verifyPassword('WrongPass', pwHash), false);
 });
 
 console.log(`\nAll ${passed} automated tests completed.`);
