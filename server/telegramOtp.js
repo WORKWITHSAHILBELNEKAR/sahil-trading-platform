@@ -57,6 +57,40 @@ export function hashSessionToken(token) {
   return crypto.createHash('sha256').update(String(token)).digest('hex');
 }
 
+export async function checkTelegramBotHealth() {
+  const cfg = getTelegramConfig();
+  if (!cfg.configured) {
+    return { ok: false, configured: false, error: 'TELEGRAM_BOT_TOKEN or TELEGRAM_BOT_USERNAME not set' };
+  }
+  try {
+    const meRes = await fetch(`https://api.telegram.org/bot${cfg.token}/getMe`);
+    const meData = await meRes.json().catch(() => ({}));
+    if (!meRes.ok || !meData.ok) {
+      return {
+        ok: false,
+        configured: true,
+        httpStatus: meRes.status,
+        error: meData.description || `Telegram getMe failed (HTTP ${meRes.status})`,
+      };
+    }
+
+    const updRes = await fetch(`https://api.telegram.org/bot${cfg.token}/getUpdates?limit=100`);
+    const updData = await updRes.json().catch(() => ({}));
+    return {
+      ok: Boolean(updRes.ok && updData.ok),
+      configured: true,
+      configuredUsername: cfg.botUsername,
+      actualBotUsername: meData.result?.username || '',
+      usernameMatches:
+        String(meData.result?.username || '').toLowerCase() === cfg.botUsername.toLowerCase(),
+      updatesCount: Array.isArray(updData.result) ? updData.result.length : 0,
+      updatesError: updData.ok ? null : updData.description || `HTTP ${updRes.status}`,
+    };
+  } catch (err) {
+    return { ok: false, configured: true, error: err.message };
+  }
+}
+
 /**
  * Checks Telegram Bot getUpdates for a user who tapped Start via deep link:
  * https://t.me/<BOT_USERNAME>?start=phone_<digitsOnly>
@@ -64,24 +98,27 @@ export function hashSessionToken(token) {
  */
 export async function resolveTelegramChatIdForPhone(digitsOnly) {
   const cfg = getTelegramConfig();
-  if (!cfg.configured) return null;
+  if (!cfg.configured) return { chatId: null, reason: 'not_configured' };
 
   try {
-    const res = await fetch(
-      `https://api.telegram.org/bot${cfg.token}/getUpdates?limit=100&allowed_updates=["message"]`
-    );
-    if (!res.ok) return null;
-    const data = await res.json();
-    if (!data.ok || !Array.isArray(data.result)) return null;
+    const res = await fetch(`https://api.telegram.org/bot${cfg.token}/getUpdates?limit=100`);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.ok || !Array.isArray(data.result)) {
+      return {
+        chatId: null,
+        reason: data.description || `Telegram getUpdates failed (HTTP ${res.status})`,
+      };
+    }
 
     const targetPayload = `phone_${digitsOnly}`;
     const last10 = digitsOnly.length >= 10 ? digitsOnly.slice(-10) : digitsOnly;
     let recentPlainStartChatId = null;
+    let anyRecentChatId = null;
     const nowSec = Math.floor(Date.now() / 1000);
 
-    // Search newest messages first
+    // Search newest messages first (include both message and edited_message)
     for (let i = data.result.length - 1; i >= 0; i--) {
-      const msg = data.result[i]?.message;
+      const msg = data.result[i]?.message || data.result[i]?.edited_message;
       if (!msg?.chat?.id) continue;
 
       const text = String(msg.text || '').trim();
@@ -89,7 +126,7 @@ export async function resolveTelegramChatIdForPhone(digitsOnly) {
 
       // Priority 1: Exact deep-link payload match (/start phone_91...)
       if (text === `/start ${targetPayload}` || text.includes(targetPayload)) {
-        return String(msg.chat.id);
+        return { chatId: String(msg.chat.id), reason: 'deep_link_match' };
       }
 
       // Priority 2: User sent their phone number (full or last 10 digits)
@@ -97,7 +134,7 @@ export async function resolveTelegramChatIdForPhone(digitsOnly) {
         textDigits &&
         (textDigits === digitsOnly || (last10.length >= 10 && textDigits.endsWith(last10)))
       ) {
-        return String(msg.chat.id);
+        return { chatId: String(msg.chat.id), reason: 'phone_text_match' };
       }
 
       // Priority 3: User shared Telegram contact
@@ -106,21 +143,32 @@ export async function resolveTelegramChatIdForPhone(digitsOnly) {
         contactPhone &&
         (contactPhone === digitsOnly || (last10.length >= 10 && contactPhone.endsWith(last10)))
       ) {
-        return String(msg.chat.id);
+        return { chatId: String(msg.chat.id), reason: 'contact_match' };
       }
 
-      // Priority 4: Fallback to most recent plain /start (Telegram Desktop often strips ?start= payload)
+      // Priority 4: Fallback to most recent /start (within 24h)
       if (!recentPlainStartChatId && text.startsWith('/start')) {
         const msgAgeSec = nowSec - (Number(msg.date) || 0);
         if (msgAgeSec <= 86400) {
           recentPlainStartChatId = String(msg.chat.id);
         }
       }
+
+      if (!anyRecentChatId) {
+        const msgAgeSec = nowSec - (Number(msg.date) || 0);
+        if (msgAgeSec <= 86400) {
+          anyRecentChatId = String(msg.chat.id);
+        }
+      }
     }
 
-    return recentPlainStartChatId;
-  } catch {
-    return null;
+    const fallbackId = recentPlainStartChatId || anyRecentChatId;
+    return {
+      chatId: fallbackId,
+      reason: fallbackId ? 'recent_start_fallback' : `no_matching_updates (total=${data.result.length})`,
+    };
+  } catch (err) {
+    return { chatId: null, reason: err.message };
   }
 }
 

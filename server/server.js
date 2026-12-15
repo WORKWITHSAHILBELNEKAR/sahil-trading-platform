@@ -35,6 +35,7 @@ import { encryptSecret, decryptSecret, maskApiKey } from './crypto.js';
 import { pullExnessAccountData } from './exnessClient.js';
 import {
   getTelegramConfig,
+  checkTelegramBotHealth,
   normalizePhone,
   generateSixDigitOtp,
   hashOtp,
@@ -126,6 +127,11 @@ app.get('/api/auth/config', (_req, res) => {
   });
 });
 
+app.get('/api/auth/telegram/check', async (_req, res) => {
+  const status = await checkTelegramBotHealth();
+  return res.json(status);
+});
+
 app.post('/api/auth/otp/send', async (req, res) => {
   try {
     const { countryCode, phone, purpose = 'signup', telegramChatId = '' } = req.body || {};
@@ -159,13 +165,17 @@ app.post('/api/auth/otp/send', async (req, res) => {
       });
     }
 
-    // Resolve Telegram Chat ID: explicit > saved on user > live getUpdates deep-link match
+    // Resolve Telegram Chat ID: explicit > saved on user > live getUpdates match
     let resolvedChatId = String(telegramChatId || '').trim();
+    let resolveReason = 'explicit';
     if (!resolvedChatId && existingUser?.telegram_chat_id) {
       resolvedChatId = String(existingUser.telegram_chat_id).trim();
+      resolveReason = 'saved_user';
     }
     if (!resolvedChatId) {
-      resolvedChatId = (await resolveTelegramChatIdForPhone(digitsOnly)) || '';
+      const lookup = await resolveTelegramChatIdForPhone(digitsOnly);
+      resolvedChatId = lookup.chatId || '';
+      resolveReason = lookup.reason || 'unknown';
     }
 
     if (!resolvedChatId) {
@@ -173,7 +183,8 @@ app.post('/api/auth/otp/send', async (req, res) => {
         ok: false,
         needsTelegramStart: true,
         botDeepLink: `https://t.me/${tg.botUsername}?start=phone_${digitsOnly}`,
-        error: `Please tap "Open Telegram Bot" (@${tg.botUsername}) and press Start first so Telegram can deliver your OTP.`,
+        diagnostic: resolveReason,
+        error: `Could not detect your Telegram chat (${resolveReason}). Tap "Open Telegram Bot" (@${tg.botUsername}) and press Start, then try again.`,
       });
     }
 
